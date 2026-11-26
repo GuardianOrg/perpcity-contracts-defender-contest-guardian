@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+pragma solidity 0.8.30;
+
+import { Initializable } from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
+import { UUPSUpgradeable } from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import { IBeacon } from "@strobe/beacons/src/interfaces/IBeacon.sol";
+import { IUnlockCallback } from "@uniswap/v4-core/src/interfaces/callback/IUnlockCallback.sol";
+import { IHooks } from "@uniswap/v4-core/src/interfaces/IHooks.sol";
+import { StateLibrary } from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
+import { BalanceDelta as Delta } from "@uniswap/v4-core/src/types/BalanceDelta.sol";
+import { Currency } from "@uniswap/v4-core/src/types/Currency.sol";
+import { PoolId } from "@uniswap/v4-core/src/types/PoolId.sol";
+import { PoolKey } from "@uniswap/v4-core/src/types/PoolKey.sol";
+import { ModifyLiquidityParams as LiqParams, SwapParams } from "@uniswap/v4-core/src/types/PoolOperation.sol";
+import { Ownable } from "solady/src/auth/Ownable.sol";
+import { FixedPointMathLib } from "solady/src/utils/FixedPointMathLib.sol";
+import { IPerp } from "./interfaces/IPerp.sol";
+import { IProtocolFeeManager } from "./interfaces/IProtocolFeeManager.sol";
+import { IFees } from "./interfaces/modules/IFees.sol";
+import { IFunding } from "./interfaces/modules/IFunding.sol";
+import { IMarginRatios } from "./interfaces/modules/IMarginRatios.sol";
+import { IPriceImpact } from "./interfaces/modules/IPriceImpact.sol";
+import { IPricing } from "./interfaces/modules/IPricing.sol";
+import { MODIFY_LIQUIDITY, POOL_MANAGER, SWAP, TICK_SPACING } from "./libraries/Constants.sol";
+import { Errors } from "./libraries/Errors.sol";
+import { PerpAmmLogic } from "./libraries/PerpAmmLogic.sol";
+import { PerpLiquidationLogic } from "./libraries/PerpLiquidationLogic.sol";
+import { PerpLogic } from "./libraries/PerpLogic.sol";
+import { PerpMakerLogic } from "./libraries/PerpMakerLogic.sol";
+import { PerpPreviewLogic } from "./libraries/PerpPreviewLogic.sol";
+import { SafeBeaconIndex } from "./libraries/SafeBeaconIndex.sol";
+import {
+    AdjustMakerParams,
+    AdjustTakerParams,
+    Capacity,
+    Cumulatives,
+    FeeFund,
+    FundingState,
+    Maker,
+    Modules,
+    MoveMakerParams,
+    OpenInterest,
+    OpenMakerParams,
+    OpenTakerParams,
+    PerpStorage,
+    PhysicalCapacity,
+    Position,
+    PositionPreview,
+    PricePair,
+    Rates,
+    Snapshot,
+    SolvencyState,
+    Taker,
+    UtilizationBand
+} from "./libraries/Structs.sol";
+
+/// @title Perp
+/// @notice See the documentation in {IPerp}.
+contract Perp is IPerp, IUnlockCallback, Ownable, Initializable, UUPSUpgradeable {
+    /// @notice The owner of each active position; zero means the position ID is inactive.
+    mapping(uint256 => address) public positionOwner;
+
+    /// @notice Whether a function selector has been permanently disabled for this market.
+    mapping(bytes4 => bool) public abdicated;
+
+    /// @inheritdoc IPerp
+    IProtocolFeeManager public override protocolFeeManager;
+    /// @inheritdoc IPerp
+    PoolId public override poolId;
+    /// @inheritdoc IPerp
+    Currency public override currency0;
+    /// @inheritdoc IPerp
+    Currency public override currency1;
+    /// @inheritdoc IPerp
+    IHooks public override hooks;
+
+    /// @dev Storage for the Perp market. Declared last so new fields can be appended to PerpStorage.
+    PerpStorage internal _s;
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                     MODIFIERS
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @dev Requires the caller to be the market's current governor.
+    modifier onlyGovernor() {
+        require(msg.sender == _s.governor, Errors.NotGovernor());
+        _;
+    }
+
+    /// @dev Rejects a call whose selector has been permanently disabled by the governor.
+    modifier notAbdicated() {
+        require(!abdicated[msg.sig], Errors.Abdicated());
+        _;
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                            CONSTRUCTOR AND INITIALIZER
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @notice Locks initialization of the implementation contract.
+    /// @dev Market proxies initialize their own storage separately.
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    /// @inheritdoc IPerp
+    function initialize(
+        IProtocolFeeManager _protocolFeeManager,
+        uint256 _protocolFee,
+        address _owner,
+        address _governor,
+        address _withdrawalController,
+        Modules memory _modules,
+        PoolKey memory _poolKey,
+        uint24 _emaWindow,
+        uint32 _latency,
+        uint128 index
+    )
+        external
+        initializer
+        onlyProxy
+    {
+        _setGovernor(_governor);
+
+        (currency0, currency1) = (_poolKey.currency0, _poolKey.currency1);
+        hooks = _poolKey.hooks;
+        poolId = _poolKey.toId();
+        protocolFeeManager = _protocolFeeManager;
+
+        _s.emas = PricePair({ ammPrice: index, index: index });
+        _s.emaWindow = _emaWindow;
+        _s.latency = _latency;
+        _s.modules = _modules;
+        _s.nextPosId = 1;
+        _s.protocolFee = _protocolFee;
+        _s.rates.lastMark = _modules.pricing.fairPrice(index, index, index, index);
+        _s.rates.lastTouch = uint40(block.timestamp);
+        _s.tvlCap = type(uint256).max;
+        _s.withdrawalController = _withdrawalController;
+
+        _initializeOwner(_owner);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                 MARKET STATE VIEW
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPerp
+    function accountedTvl() external view returns (uint256 tvl) {
+        FeeFund memory fees = _s.feeFund;
+        tvl = uint256(_s.solvencyState.totalMargin) + uint256(fees.insurance) + uint256(fees.creatorFees)
+            + uint256(fees.protocolFees);
+    }
+
+    /// @inheritdoc IPerp
+    function capacity() external view returns (Capacity memory) {
+        return _s.cap;
+    }
+
+    /// @inheritdoc IPerp
+    function cumulatives() external view returns (Cumulatives memory) {
+        return _s.cumls;
+    }
+
+    /// @inheritdoc IPerp
+    function emaWindow() external view returns (uint24) {
+        return _s.emaWindow;
+    }
+
+    /// @inheritdoc IPerp
+    function feeFund() external view returns (FeeFund memory) {
+        return _s.feeFund;
+    }
+
+    /// @inheritdoc IPerp
+    function fundingState() external view returns (FundingState memory) {
+        return _s.fundingState;
+    }
+
+    /// @inheritdoc IPerp
+    function governor() external view returns (address) {
+        return _s.governor;
+    }
+
+    /// @inheritdoc IPerp
+    function latency() external view returns (uint32) {
+        return _s.latency;
+    }
+
+    /// @inheritdoc IPerp
+    function makerDetails(uint256 posId) external view returns (Maker memory) {
+        return _s.makers[posId];
+    }
+
+    /// @inheritdoc IPerp
+    function modules() external view returns (Modules memory) {
+        return _s.modules;
+    }
+
+    /// @inheritdoc IPerp
+    function nextPosId() external view returns (uint256) {
+        return _s.nextPosId;
+    }
+
+    /// @inheritdoc IPerp
+    function openInterest() external view returns (OpenInterest memory) {
+        return _s.oi;
+    }
+
+    /// @inheritdoc IPerp
+    function owner() public view override(IPerp, Ownable) returns (address) {
+        return super.owner();
+    }
+
+    /// @inheritdoc IPerp
+    function permissionlessDonationsEnabled() external view returns (bool) {
+        return _s.permissionlessDonationsEnabled;
+    }
+
+    /// @inheritdoc IPerp
+    function physicalCloseCapacity() external view returns (uint128 longClose, uint128 shortClose) {
+        PhysicalCapacity memory phys = _s.physicalCap;
+        longClose = uint128(FixedPointMathLib.min(phys.longCloseX64 >> 64, type(uint128).max));
+        shortClose = uint128(FixedPointMathLib.min(phys.shortCloseX64 >> 64, type(uint128).max));
+    }
+
+    /// @inheritdoc IPerp
+    function poolKey() public view returns (PoolKey memory) {
+        return PoolKey({ currency0: currency0, currency1: currency1, fee: 0, tickSpacing: TICK_SPACING, hooks: hooks });
+    }
+
+    /// @inheritdoc IPerp
+    function poolState() external view returns (int24 tick, uint160 sqrtPrice, uint256 ammPrice, uint128 liquidity) {
+        (tick, sqrtPrice, ammPrice) = PerpAmmLogic.poolState(poolId);
+        liquidity = StateLibrary.getLiquidity(POOL_MANAGER, poolId);
+    }
+
+    /// @inheritdoc IPerp
+    function positions(uint256 posId) external view returns (Position memory) {
+        return _s.positions[posId];
+    }
+
+    /// @inheritdoc IPerp
+    function previewPosition(uint256 posId) external view returns (PositionPreview memory) {
+        require(_positionExists(posId), Errors.PositionDoesNotExist());
+        return PerpPreviewLogic.previewPosition(_s, poolId, posId);
+    }
+
+    /// @inheritdoc IPerp
+    function protocolFee() external view returns (uint256) {
+        return _s.protocolFee;
+    }
+
+    /// @inheritdoc IPerp
+    function rates() external view returns (Rates memory) {
+        return _s.rates;
+    }
+
+    /// @inheritdoc IPerp
+    function readBeaconIndex(IBeacon beacon) external view returns (uint128) {
+        return SafeBeaconIndex.read(beacon, _s.latency);
+    }
+
+    /// @inheritdoc IPerp
+    function solvencyState() external view returns (SolvencyState memory) {
+        return _s.solvencyState;
+    }
+
+    /// @inheritdoc IPerp
+    function takerDetails(uint256 posId) external view returns (Taker memory) {
+        return _s.takers[posId];
+    }
+
+    /// @inheritdoc IPerp
+    function tvlCap() external view returns (uint256) {
+        return _s.tvlCap;
+    }
+
+    /// @inheritdoc IPerp
+    function utilizationBand() external view returns (UtilizationBand memory) {
+        return _s.utilizationBand;
+    }
+
+    /// @inheritdoc IPerp
+    function withdrawalController() external view returns (address) {
+        return _s.withdrawalController;
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                   MAKER ACTIONS
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPerp
+    function openMaker(OpenMakerParams calldata params) external returns (uint256 posId) {
+        _checkDeadline(params.deadline);
+        _validateMarginInput(params.margin);
+        require(params.holder != address(0), Errors.ZeroAddress());
+        posId = PerpMakerLogic.openMaker(_s, poolId, params);
+        _updatePositionOwner(posId, address(0), params.holder);
+    }
+
+    /// @inheritdoc IPerp
+    function adjustMaker(AdjustMakerParams calldata params) external {
+        _checkDeadline(params.deadline);
+        address posOwner = _positionOwner(params.posId);
+        require(msg.sender == posOwner, Errors.UnauthorizedCaller());
+        require(_s.makers[params.posId].liquidity != 0, Errors.NonMakerPosition());
+        bool closed = PerpMakerLogic.adjustMaker(_s, poolId, params, posOwner);
+        if (closed) _updatePositionOwner(params.posId, posOwner, address(0));
+    }
+
+    /// @inheritdoc IPerp
+    function moveMaker(MoveMakerParams calldata params) external {
+        _checkDeadline(params.deadline);
+        address posOwner = _positionOwner(params.posId);
+        require(msg.sender == posOwner, Errors.UnauthorizedCaller());
+        require(_s.makers[params.posId].liquidity != 0, Errors.NonMakerPosition());
+        PerpMakerLogic.moveMaker(_s, poolId, params, posOwner);
+    }
+
+    /// @inheritdoc IPerp
+    function liquidateMaker(uint256 posId, address liquidationFeeRecipient, uint128 liquidityAmount) external {
+        address posOwner = _positionOwner(posId);
+        require(_s.makers[posId].liquidity != 0, Errors.NonMakerPosition());
+        bool closed =
+            PerpLiquidationLogic.liquidateMaker(_s, poolId, posId, posOwner, liquidationFeeRecipient, liquidityAmount);
+        if (closed) _updatePositionOwner(posId, posOwner, address(0));
+    }
+
+    /// @inheritdoc IPerp
+    function backstopMaker(uint256 posId, uint128 marginIn, address positionRecipient, uint64 deadline) external {
+        _checkDeadline(deadline);
+        _validateMarginInput(marginIn);
+        address posOwner = _positionOwner(posId);
+        require(positionRecipient != address(0), Errors.ZeroAddress());
+        require(_s.makers[posId].liquidity != 0, Errors.NonMakerPosition());
+        PerpLiquidationLogic.backstopMaker(_s, poolId, posId, marginIn, positionRecipient);
+        if (positionRecipient != posOwner) _updatePositionOwner(posId, posOwner, positionRecipient);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                   TAKER ACTIONS
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPerp
+    function openTaker(OpenTakerParams calldata params) external returns (uint256 posId) {
+        _checkDeadline(params.deadline);
+        _validateMarginInput(params.margin);
+        require(params.holder != address(0), Errors.ZeroAddress());
+        posId = PerpLogic.openTaker(_s, poolId, params);
+        _updatePositionOwner(posId, address(0), params.holder);
+    }
+
+    /// @inheritdoc IPerp
+    function adjustTaker(AdjustTakerParams calldata params) external {
+        _checkDeadline(params.deadline);
+        address posOwner = _positionOwner(params.posId);
+        require(msg.sender == posOwner, Errors.UnauthorizedCaller());
+        require(_s.makers[params.posId].liquidity == 0, Errors.NonTakerPosition());
+        if (params.reduceOnly) _checkReduceOnly(_s.positions[params.posId].delta.amount0(), params.perpDelta);
+        bool closed = PerpLogic.adjustTaker(_s, poolId, params, posOwner);
+        if (closed) _updatePositionOwner(params.posId, posOwner, address(0));
+    }
+
+    /// @inheritdoc IPerp
+    function liquidateTaker(uint256 posId, address liquidationFeeRecipient, uint128 perpAmount) external {
+        address posOwner = _positionOwner(posId);
+        require(_s.makers[posId].liquidity == 0, Errors.NonTakerPosition());
+        bool closed =
+            PerpLiquidationLogic.liquidateTaker(_s, poolId, posId, posOwner, liquidationFeeRecipient, perpAmount);
+        if (closed) _updatePositionOwner(posId, posOwner, address(0));
+    }
+
+    /// @inheritdoc IPerp
+    function backstopTaker(uint256 posId, uint128 marginIn, address positionRecipient, uint64 deadline) external {
+        _checkDeadline(deadline);
+        _validateMarginInput(marginIn);
+        address posOwner = _positionOwner(posId);
+        require(positionRecipient != address(0), Errors.ZeroAddress());
+        require(_s.makers[posId].liquidity == 0, Errors.NonTakerPosition());
+        PerpLiquidationLogic.backstopTaker(_s, poolId, posId, marginIn, positionRecipient);
+        if (positionRecipient != posOwner) _updatePositionOwner(posId, posOwner, positionRecipient);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                   PERMISSIONLESS
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPerp
+    function touch() external {
+        PerpLogic.touch(_s, poolId);
+    }
+
+    /// @inheritdoc IPerp
+    function donate(uint128 amount) external {
+        require(_s.permissionlessDonationsEnabled || msg.sender == owner(), Errors.DonationsRestricted());
+        require(amount != 0, Errors.ZeroAmount());
+        PerpLogic.donate(_s, amount);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                   PROTOCOL FEES
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPerp
+    function collectProtocolFees(address recipient) external {
+        require(protocolFeeManager.canCollectProtocolFees(msg.sender), Errors.UnauthorizedCaller());
+        uint80 protocolFees = _s.feeFund.protocolFees;
+        _s.feeFund.protocolFees = 0;
+        PerpLogic.releasePayout(_s.withdrawalController, recipient, protocolFees);
+        emit ProtocolFeesCollected(protocolFees, recipient);
+    }
+
+    /// @inheritdoc IPerp
+    function syncProtocolFee() external {
+        _s.protocolFee = protocolFeeManager.protocolFee();
+        emit ProtocolFeeSynced(_s.protocolFee);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                       OWNER
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPerp
+    function collectCreatorFees(address recipient) external onlyOwner {
+        uint80 creatorFees = _s.feeFund.creatorFees;
+        _s.feeFund.creatorFees = 0;
+        PerpLogic.releasePayout(_s.withdrawalController, recipient, creatorFees);
+        emit CreatorFeesCollected(creatorFees, recipient);
+    }
+
+    /// @inheritdoc IPerp
+    function lowerTvlCap(uint256 newTvlCap) external onlyOwner {
+        require(newTvlCap < _s.tvlCap, Errors.AmountNotDecreased());
+        _s.tvlCap = newTvlCap;
+        emit SetTvlCap(newTvlCap);
+    }
+
+    /// @inheritdoc IPerp
+    function setEmaWindow(uint24 newEmaWindow) external onlyOwner {
+        require(newEmaWindow != 0, Errors.EmaWindowTooLow());
+        Snapshot memory snap = PerpLogic.accrue(_s, poolId);
+        _s.emaWindow = newEmaWindow;
+        PerpLogic.refreshRatesAndEmas(_s, poolId, snap.spots, snap.emas);
+        emit SetEmaWindow(newEmaWindow);
+    }
+
+    /// @inheritdoc IPerp
+    function setLatency(uint32 newLatency) external onlyOwner {
+        _s.latency = newLatency;
+        emit SetLatency(newLatency);
+    }
+
+    /// @inheritdoc IPerp
+    function setPermissionlessDonationsEnabled(bool enabled) external onlyOwner {
+        _s.permissionlessDonationsEnabled = enabled;
+        emit PermissionlessDonationsEnabledSet(enabled);
+    }
+
+    /// @dev Owner-only and immediate. A governor abdication of upgradeToAndCall freezes the code permanently.
+    function _authorizeUpgrade(address) internal view override onlyOwner notAbdicated { }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                      GOVERNOR
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPerp
+    function abdicate(bytes4 selector) external onlyGovernor notAbdicated {
+        abdicated[selector] = true;
+        emit Abdicate(selector);
+    }
+
+    /// @inheritdoc IPerp
+    function setBeacon(IBeacon newBeacon) external onlyGovernor notAbdicated {
+        require(address(newBeacon) != address(0), Errors.ZeroAddress());
+
+        uint128 incomingIndex = SafeBeaconIndex.read(newBeacon, _s.latency);
+        IBeacon outgoingBeacon = _s.modules.beacon;
+
+        // Isolate an outgoing-beacon read failure so migration can fall back to the validated incoming index.
+        (bool ok, bytes memory data) = address(this).staticcall(abi.encodeCall(this.readBeaconIndex, (outgoingBeacon)));
+
+        uint128 indexToUse = ok ? abi.decode(data, (uint128)) : incomingIndex;
+        if (!ok) emit BeaconRecoveryUsed(address(outgoingBeacon), address(newBeacon));
+
+        Snapshot memory snap = PerpLogic.accrue(_s, poolId, indexToUse);
+
+        _s.modules.beacon = newBeacon;
+        snap.spots.index = incomingIndex;
+        PerpLogic.refreshRatesAndEmas(_s, poolId, snap.spots, snap.emas);
+        emit SetBeacon(address(newBeacon));
+    }
+
+    /// @inheritdoc IPerp
+    function setFeesModule(IFees newFees) external onlyGovernor notAbdicated {
+        Snapshot memory snap = PerpLogic.accrue(_s, poolId);
+        _s.modules.fees = newFees;
+        PerpLogic.refreshRatesAndEmas(_s, poolId, snap.spots, snap.emas);
+        emit SetFeesModule(address(newFees));
+    }
+
+    /// @inheritdoc IPerp
+    function setFundingModule(IFunding newFunding) external onlyGovernor notAbdicated {
+        Snapshot memory snap = PerpLogic.accrue(_s, poolId);
+        _s.modules.funding = newFunding;
+        PerpLogic.refreshRatesAndEmas(_s, poolId, snap.spots, snap.emas);
+        emit SetFundingModule(address(newFunding));
+    }
+
+    /// @inheritdoc IPerp
+    function setGovernor(address newGovernor) external onlyGovernor notAbdicated {
+        _setGovernor(newGovernor);
+    }
+
+    /// @dev Checks the new governor is not zero address and updates it.
+    function _setGovernor(address newGovernor) private {
+        require(newGovernor != address(0), Errors.ZeroAddress());
+        _s.governor = newGovernor;
+        emit SetGovernor(newGovernor);
+    }
+
+    /// @inheritdoc IPerp
+    function setMarginRatiosModule(IMarginRatios newMarginRatios) external onlyGovernor notAbdicated {
+        Snapshot memory snap = PerpLogic.accrue(_s, poolId);
+        _s.modules.marginRatios = newMarginRatios;
+        PerpLogic.refreshRatesAndEmas(_s, poolId, snap.spots, snap.emas);
+        emit SetMarginRatiosModule(address(newMarginRatios));
+    }
+
+    /// @inheritdoc IPerp
+    function setPriceImpactModule(IPriceImpact newPriceImpact) external onlyGovernor notAbdicated {
+        Snapshot memory snap = PerpLogic.accrue(_s, poolId);
+        _s.modules.priceImpact = newPriceImpact;
+        PerpLogic.refreshRatesAndEmas(_s, poolId, snap.spots, snap.emas);
+        emit SetPriceImpactModule(address(newPriceImpact));
+    }
+
+    /// @inheritdoc IPerp
+    function setPricingModule(IPricing newPricing) external onlyGovernor notAbdicated {
+        Snapshot memory snap = PerpLogic.accrue(_s, poolId);
+        _s.modules.pricing = newPricing;
+        PerpLogic.refreshRatesAndEmas(_s, poolId, snap.spots, snap.emas);
+        emit SetPricingModule(address(newPricing));
+    }
+
+    /// @inheritdoc IPerp
+    function setTvlCap(uint256 newTvlCap) external onlyGovernor notAbdicated {
+        _s.tvlCap = newTvlCap;
+        emit SetTvlCap(newTvlCap);
+    }
+
+    /// @inheritdoc IPerp
+    function setWithdrawalController(address newController) external onlyGovernor notAbdicated {
+        _s.withdrawalController = newController;
+        emit SetWithdrawalController(newController);
+    }
+
+    /// @inheritdoc IPerp
+    function claimSurplus(address recipient) external onlyGovernor notAbdicated returns (uint256 amount) {
+        amount = PerpLogic.claimSurplus(_s, recipient);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                             UNISWAP V4 UNLOCK CALLBACK
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IUnlockCallback
+    /// @dev PoolManager only. Decodes liquidity or swap actions and settles deltas through ERC-6909 claims.
+    /// Liquidity changes return both the pool delta and native fee delta.
+    function unlockCallback(bytes calldata data) external override returns (bytes memory encodedDelta) {
+        require(msg.sender == address(POOL_MANAGER), Errors.NotPoolManager());
+
+        (uint8 action, bytes memory encodedParams) = abi.decode(data, (uint8, bytes));
+
+        Delta balanceDelta;
+        Delta feeDelta;
+
+        if (action == MODIFY_LIQUIDITY) {
+            (balanceDelta, feeDelta) =
+                POOL_MANAGER.modifyLiquidity(poolKey(), abi.decode(encodedParams, (LiqParams)), "");
+        } else if (action == SWAP) {
+            balanceDelta = POOL_MANAGER.swap(poolKey(), abi.decode(encodedParams, (SwapParams)), "");
+        } else {
+            revert Errors.InvalidCallbackAction();
+        }
+
+        int256 currency0Delta = balanceDelta.amount0();
+        int256 currency1Delta = balanceDelta.amount1();
+
+        if (currency0Delta > 0) POOL_MANAGER.mint(address(this), currency0.toId(), uint256(currency0Delta));
+        else if (currency0Delta < 0) POOL_MANAGER.burn(address(this), currency0.toId(), uint256(-currency0Delta));
+
+        if (currency1Delta > 0) POOL_MANAGER.mint(address(this), currency1.toId(), uint256(currency1Delta));
+        else if (currency1Delta < 0) POOL_MANAGER.burn(address(this), currency1.toId(), uint256(-currency1Delta));
+
+        return action == MODIFY_LIQUIDITY ? abi.encode(balanceDelta, feeDelta) : abi.encode(balanceDelta);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                 POSITION OWNERSHIP
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @dev Uses the ownership record as the existence check; economic fields may be zero on an active position.
+    function _positionExists(uint256 posId) private view returns (bool) {
+        return positionOwner[posId] != address(0);
+    }
+
+    /// @dev Returns the recorded owner, reverting with PositionDoesNotExist before authorization or type checks.
+    function _positionOwner(uint256 posId) private view returns (address posOwner) {
+        posOwner = positionOwner[posId];
+        require(posOwner != address(0), Errors.PositionDoesNotExist());
+    }
+
+    /// @dev Records every open, close, liquidation, or backstop ownership transition through one event-emitting path.
+    function _updatePositionOwner(uint256 posId, address oldOwner, address newOwner) private {
+        positionOwner[posId] = newOwner;
+        emit PositionOwnerUpdated(posId, oldOwner, newOwner);
+    }
+
+    /*//////////////////////////////////////////////////////////////////////////
+                                  INTERNAL CHECKS
+    //////////////////////////////////////////////////////////////////////////*/
+
+    /// @dev Requires the current timestamp to be at or before the supplied deadline.
+    function _checkDeadline(uint64 deadline) private view {
+        require(block.timestamp <= deadline, Errors.DeadlineExpired());
+    }
+
+    /// @dev Rejects an increase in absolute perp exposure or a flip through zero to the opposite side: the delta
+    /// must lie between zero and the delta that closes the position exactly. Compares without adding, so
+    /// out-of-range deltas cannot overflow.
+    function _checkReduceOnly(int128 positionPreDelta, int256 delta) private pure {
+        int256 closingDelta = -int256(positionPreDelta);
+        (int256 lowest, int256 highest) = closingDelta < 0 ? (closingDelta, int256(0)) : (int256(0), closingDelta);
+        require(lowest <= delta && delta <= highest, Errors.ReduceOnlyViolated());
+    }
+
+    /// @dev Requires the supplied margin to fit the signed collateral-transfer representation.
+    function _validateMarginInput(uint128 margin) private pure {
+        require(margin <= uint128(type(int128).max), Errors.MarginTooHigh());
+    }
+}
